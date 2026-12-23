@@ -1,0 +1,85 @@
+FINAL TASK - Personal Expense Tracker API
+npm init -y
+npm install express mongoose validator bcryptjs jsonwebtoken
+npm install --save-dev nodemon
+
+// src/db/mongoose.js
+const mongoose = require('mongoose')
+mongoose.connect('mongodb://127.0.0.1:27017/expense-tracker')
+
+// src/models/user.js
+const mongoose = require('mongoose')
+const validator = require('validator')
+const bcrypt = require('bcryptjs')
+const jwt = require('jsonwebtoken')
+const userSchema = new mongoose.Schema({
+  username: { type: String, required: true, trim: true },
+  email: { type: String, required: true, trim: true, lowercase: true, unique: true, validate(v){ if(!validator.isEmail(v)) throw new Error('Email is invalid') } },
+  password: { type: String, required: true, trim: true, minlength: 8, validate(v){ if(!/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%^&*]).+$/.test(v)) throw new Error('Password must contain uppercase, lowercase, number and special') } },
+  age: { type: Number, default: 18, validate(v){ if(v<=0) throw new Error('Age must be > 0') } },
+  monthlyBudget: { type: Number, default: 0, validate(v){ if(v<0) throw new Error('monthlyBudget >= 0') } },
+  tokens: [{ type: String, required: true }]
+})
+userSchema.pre('save', async function(n){ if(this.isModified('password')) this.password = await bcrypt.hash(this.password, 8); n() })
+userSchema.statics.findByCredentials = async (email, password) => { const u = await User.findOne({email}); if(!u) throw new Error('Unable to login'); if(!await bcrypt.compare(password, u.password)) throw new Error('Unable to login'); return u }
+userSchema.methods.generateToken = async function(){ const t = jwt.sign({_id: this._id.toString()}, 'thisismysecret'); this.tokens = this.tokens.concat(t); await this.save(); return t }
+userSchema.methods.toJSON = function(){ const o = this.toObject(); delete o.password; delete o.tokens; return o }
+const User = mongoose.model('User', userSchema)
+module.exports = User
+
+// src/models/expense.js
+const mongoose = require('mongoose')
+const expenseSchema = new mongoose.Schema({
+  title: { type: String, required: true, trim: true, minlength: 3 },
+  amount: { type: Number, required: true, validate(v){ if(v<=0) throw new Error('Amount > 0') } },
+  category: { type: String, required: true, trim: true, lowercase: true },
+  notes: { type: String, trim: true, default: '' },
+  isPaid: { type: Boolean, default: true },
+  owner: { type: mongoose.Schema.Types.ObjectId, required: true, ref: 'User' }
+})
+module.exports = mongoose.model('Expense', expenseSchema)
+
+// src/middleware/auth.js
+const jwt = require('jsonwebtoken')
+const User = require('../models/user')
+const auth = async (req, res, next) => { try { const token = req.header('Authorization').replace('Bearer ', ''); const d = jwt.verify(token, 'thisismysecret'); const user = await User.findOne({_id: d._id, tokens: token}); if(!user) throw new Error(); req.user = user; req.token = token; next() } catch(e){ res.status(401).send({error: 'Please authenticate'}) } }
+module.exports = auth
+
+// src/routers/user.js
+const express = require('express')
+const User = require('../models/user')
+const auth = require('../middleware/auth')
+const router = new express.Router()
+router.post('/users', async (req, res) => { const user = new User(req.body); try { await user.save(); const token = await user.generateToken(); res.status(201).send({user, token}) } catch(e){ res.status(400).send(e) } })
+router.post('/login', async (req, res) => { try { const user = await User.findByCredentials(req.body.email, req.body.password); const token = await user.generateToken(); res.send({user, token}) } catch(e){ res.status(400).send({error: 'Unable to login'}) } })
+router.get('/profile', auth, async (req, res) => { res.send(req.user) })
+router.patch('/profile', auth, async (req, res) => { const updates = Object.keys(req.body); const allowed = ['username','age','monthlyBudget','password']; if(!updates.every(u => allowed.includes(u))) return res.status(400).send({error: 'Invalid updates!'}); try { updates.forEach(u => req.user[u] = req.body[u]); await req.user.save(); res.send(req.user) } catch(e){ res.status(400).send(e) } })
+router.delete('/profile', auth, async (req, res) => { try { await req.user.deleteOne(); res.send(req.user) } catch(e){ res.status(500).send() } })
+router.delete('/logout', auth, async (req, res) => { try { req.user.tokens = req.user.tokens.filter(t => t !== req.token); await req.user.save(); res.send() } catch(e){ res.status(500).send() } })
+router.delete('/logoutAll', auth, async (req, res) => { try { req.user.tokens = []; await req.user.save(); res.send() } catch(e){ res.status(500).send() } })
+module.exports = router
+
+// src/routers/expense.js
+const express = require('express')
+const Expense = require('../models/expense')
+const auth = require('../middleware/auth')
+const router = new express.Router()
+router.post('/expenses', auth, async (req, res) => { const e = new Expense({...req.body, owner: req.user._id}); try { await e.save(); res.status(201).send(e) } catch(err){ res.status(400).send(err) } })
+router.get('/expenses', auth, async (req, res) => { try { res.send(await Expense.find({owner: req.user._id})) } catch(e){ res.status(500).send() } })
+router.get('/expenses/:id', auth, async (req, res) => { try { const e = await Expense.findOne({_id: req.params.id, owner: req.user._id}); if(!e) return res.status(404).send(); res.send(e) } catch(e){ res.status(500).send() } })
+router.patch('/expenses/:id', auth, async (req, res) => { try { const e = await Expense.findOneAndUpdate({_id: req.params.id, owner: req.user._id}, req.body, {new: true, runValidators: true}); if(!e) return res.status(404).send(); res.send(e) } catch(e){ res.status(400).send(e) } })
+router.delete('/expenses/:id', auth, async (req, res) => { try { const e = await Expense.findOneAndDelete({_id: req.params.id, owner: req.user._id}); if(!e) return res.status(404).send(); res.send(e) } catch(e){ res.status(500).send() } })
+module.exports = router
+
+// src/app.js
+const express = require('express')
+require('./db/mongoose')
+const userRouter = require('./routers/user')
+const expenseRouter = require('./routers/expense')
+const app = express()
+app.use(express.json())
+app.use(userRouter)
+app.use(expenseRouter)
+app.listen(3000, () => console.log('Server is up on port 3000'))
+
+// RUN: node src/app.js
