@@ -1,4 +1,6 @@
 FINAL TASK - Personal Expense Tracker API
+# Final Task - Expense Tracker
+# Name: Mony Fayez
 npm init -y
 npm install express mongoose validator bcryptjs jsonwebtoken
 npm install --save-dev nodemon
